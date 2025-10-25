@@ -1,0 +1,12 @@
+# Ignorar el entorno virtual
+.venv/
+
+# Ignorar archivos de secretos (crearemos uno pronto)
+.env
+
+# Ignorar cachés de Python
+__pycache__/
+*.pyc
+
+# Ignorar archivos de sistema de macOS
+.DS_Store
