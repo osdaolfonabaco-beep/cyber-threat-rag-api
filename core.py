@@ -1,104 +1,157 @@
+"""
+Core RAG (Retrieval-Augmented Generation) Logic Module.
+
+This module contains the "brain" of the application. It initializes
+all the necessary components for the RAG chain:
+1. The LLM (Anthropic Claude 3 Haiku)
+2. The Embedding Model (local Hugging Face model)
+3. The Vector Store (ChromaDB)
+4. The RAG Prompt Template
+
+It exposes a single function, `get_rag_response()`, which the API
+layer (main.py) calls to get answers.
+"""
+
 from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_anthropic import ChatAnthropic
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnablePassthrough
+from langchain_core.runnables import RunnablePassthrough, Runnable
 from langchain_core.output_parsers import StrOutputParser
+from typing import Dict, Any
 
-from config import ANTHROPIC_API_KEY # ¡Ahora sí usamos nuestra clave!
-from ingest import CHROMA_DB_PATH, EMBEDDING_MODEL_NAME # Reutilizamos nuestras constantes
-
-# --- 1. Inicializar el "Cerebro" (LLM) ---
-# Aquí nos conectamos a Anthropic.
-# - model='claude-3-haiku-20240307': Especifica el modelo exacto. Haiku es rápido y barato.
-# - temperature=0: Le pedimos al modelo que sea lo más fáctico y
-#   determinista posible, sin "alucinar".
-print("Inicializando el Cerebro (Anthropic Haiku 3)...")
-llm = ChatAnthropic(
-    model='claude-3-haiku-20240307',
-    temperature=0,
-    api_key=ANTHROPIC_API_KEY
+# Import centralized config and logger
+from config import (
+    ANTHROPIC_API_KEY,
+    CHROMA_DB_PATH,
+    EMBEDDING_MODEL_NAME,
+    ANTHROPIC_MODEL_NAME,
+    logger  # Use the pre-configured logger
 )
 
-# --- 2. Inicializar el "Traductor" (Embeddings) ---
-# Debemos usar el MISMO modelo que usamos para la ingesta.
-print("Inicializando el Traductor de Embeddings local...")
-embeddings_model = HuggingFaceEmbeddings(
-    model_name=EMBEDDING_MODEL_NAME
-)
-
-# --- 3. Cargar la "Memoria" (Vector Store) ---
-# Nos conectamos a la carpeta chroma_db que ya existe en el disco.
-print("Cargando la Memoria (ChromaDB)...")
-vector_store = Chroma(
-    persist_directory=CHROMA_DB_PATH,
-    embedding_function=embeddings_model
-)
-
-# Convertimos la base de datos en un "Retriever".
-# Un retriever es un objeto que sabe cómo "buscar" documentos.
-# k=3: Le pedimos que nos devuelva los 3 "chunks" más relevantes.
-retriever = vector_store.as_retriever(search_kwargs={"k": 3})
-print("¡Sistema de recuperación listo!")
-
-
-# --- 4. Crear el "Prompt" (La Instrucción) ---
-# Este es el cerebro de nuestro cerebro. Le decimos a la IA
-# exactamente cómo debe comportarse.
+# --- RAG Prompt Template ---
+# This is the "system prompt" for the RAG chain.
+# It strictly instructs the LLM on its role and constraints.
 RAG_PROMPT_TEMPLATE = """
-Eres un asistente experto en inteligencia de ciberamenazas.
-Tu trabajo es responder a la pregunta del analista basándote ÚNICAMENTE en el
-contexto de inteligencia proporcionado.
-Si el contexto no contiene la respuesta, di 'No tengo información sobre eso'.
+You are an expert cybersecurity threat intelligence analyst.
+Your sole purpose is to answer the user's question based *ONLY*
+on the provided context.
 
-CONTEXTO:
+- Do not use any outside knowledge.
+- If the context does not contain the answer, you MUST state:
+  'Based on the provided context, I do not have that information.'
+
+CONTEXT:
 {context}
 
-PREGUNTA:
+QUESTION:
 {question}
 
-RESPUESTA:
+ANSWER:
 """
-rag_prompt = ChatPromptTemplate.from_template(RAG_PROMPT_TEMPLATE)
 
+# --- Global Initialization ---
+# We initialize the chain components once when the module is imported.
+# This ensures the API is ready to serve requests immediately.
+# We wrap this in a try/except block to fail fast on startup if
+# a critical component (like the DB) is missing.
 
-# --- 5. Crear la "Cadena" (RAG Chain) ---
-# Aquí es donde LangChain brilla. Definimos el flujo de datos
-# usando el operador "pipe" (|).
-print("Creando la cadena RAG...")
+try:
+    # 1. Initialize LLM (The "Brain")
+    logger.info(f"Initializing LLM: {ANTHROPIC_MODEL_NAME}")
+    llm = ChatAnthropic(
+        model=ANTHROPIC_MODEL_NAME,
+        temperature=0,  # Strict, factual responses
+        api_key=ANTHROPIC_API_KEY
+    )
 
-# Esta es la definición de la cadena RAG:
-# 1. RunnablePassthrough(): Toma la pregunta del usuario y la pasa.
-# 2. retriever: Busca en ChromaDB los 3 chunks relevantes.
-# 3. rag_prompt: Inserta la pregunta y los chunks en nuestra plantilla de prompt.
-# 4. llm: Envía el prompt completado a Haiku 3.
-# 5. StrOutputParser(): Extrae solo el texto de la respuesta de la IA.
-rag_chain = (
-    {"context": retriever, "question": RunnablePassthrough()}
-    | rag_prompt
-    | llm
-    | StrOutputParser()
-)
+    # 2. Initialize Embedding Model (The "Translator")
+    logger.info(f"Initializing embedding model: {EMBEDDING_MODEL_NAME}")
+    embeddings_model = HuggingFaceEmbeddings(
+        model_name=EMBEDDING_MODEL_NAME
+    )
 
-print("¡Cadena RAG creada exitosamente!")
+    # 3. Load Vector Store (The "Memory")
+    logger.info(f"Loading persistent vector store from: {CHROMA_DB_PATH}")
+    vector_store = Chroma(
+        persist_directory=CHROMA_DB_PATH,
+        embedding_function=embeddings_model
+    )
+
+    # 4. Create Retriever
+    logger.info("Defining vector store retriever (k=3)...")
+    retriever = vector_store.as_retriever(
+        search_type="similarity",
+        search_kwargs={"k": 3}  # Retrieve top 3 most relevant chunks
+    )
+
+    # 5. Create RAG Prompt
+    logger.info("Creating RAG prompt template...")
+    rag_prompt = ChatPromptTemplate.from_template(RAG_PROMPT_TEMPLATE)
+
+    # 6. Assemble the RAG Chain
+    logger.info("Assembling RAG chain...")
+    # This is the "LangChain Expression Language" (LCEL) chain
+    # It defines the data flow:
+    # 1. Pass the question to the retriever and as passthrough.
+    # 2. Format the prompt with retrieved context and the question.
+    # 3. Pass the formatted prompt to the LLM.
+    # 4. Parse the output to a simple string.
+    rag_chain: Runnable[Dict[str, Any], str] = (
+        {"context": retriever, "question": RunnablePassthrough()}
+        | rag_prompt
+        | llm
+        | StrOutputParser()
+    )
+    logger.info("RAG chain created successfully. Core module is ready.")
+
+except FileNotFoundError:
+    logger.error(f"FATAL: ChromaDB directory not found at {CHROMA_DB_PATH}.")
+    logger.error("Please run the 'ingest.py' script first to create the database.")
+    # Re-raise the error to stop the application from starting
+    raise
+except Exception as e:
+    logger.error(f"FATAL: Failed to initialize RAG chain: {e}", exc_info=True)
+    # Re-raise the error
+    raise
+
 
 def get_rag_response(question: str) -> str:
     """
-    Función principal: toma una pregunta y devuelve una respuesta.
-    """
-    print(f"\nRecibida nueva pregunta: {question}")
-    print("Invocando cadena RAG...")
-    response = rag_chain.invoke(question)
-    return response
+    Executes the full RAG chain with a given question.
 
-# --- Punto de entrada para probar este archivo ---
+    This function is intended to be called by the API layer.
+    It includes error handling in case the chain invocation fails.
+
+    Args:
+        question: The user's question.
+
+    Returns:
+        The LLM's answer, based on the retrieved context, or
+        an error message if the invocation fails.
+    """
+    logger.info(f"Invoking RAG chain for question: '{question[:50]}...'")
+    try:
+        response = rag_chain.invoke(question)
+        logger.info("RAG chain invocation successful.")
+        return response
+    except Exception as e:
+        logger.error(f"Error during RAG chain invocation: {e}", exc_info=True)
+        # Return a user-friendly error to the API
+        return "An error occurred while processing your request. Please check the server logs."
+
+
 if __name__ == "__main__":
-    print("\n--- Probando el 'core' del sistema RAG ---")
+    """
+    Main block for direct testing of the core module.
+    e.g., `python core.py`
+    """
+    logger.info("--- [START] Core RAG Module Test ---")
     
-    # Hacemos una pregunta sobre el artículo que ingerimos
-    test_question = "¿Qué es Cryptomus y por qué fue multado?"
+    test_question = "What is Cryptomus and why was it fined?"
     
-    respuesta = get_rag_response(test_question)
+    answer = get_rag_response(test_question)
     
-    print("\n--- Respuesta del Asistente ---")
-    print(respuesta)
+    logger.info(f"\n--- Test Question ---\n{test_question}")
+    logger.info(f"\n--- Test Answer ---\n{answer}")
+    logger.info("--- [END] Core RAG Module Test ---")
