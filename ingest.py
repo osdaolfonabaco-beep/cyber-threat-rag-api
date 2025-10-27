@@ -1,116 +1,176 @@
+"""
+Data Ingestion Module for the Cyber Threat RAG API.
+
+This script is responsible for:
+1. Scraping the KrebsOnSecurity homepage to find the latest article.
+2. Scraping the content of that article.
+3. Processing the text: splitting it into chunks.
+4. Embedding the chunks: converting them into vectors using a local model.
+5. Storing the vectors and text in a ChromaDB vector store.
+
+This module is designed to be run as a standalone script to populate
+or update the vector database with new intelligence.
+"""
+
+import logging
 import requests
 from bs4 import BeautifulSoup
-
-# --- Imports para el procesamiento de IA (MODIFICADO) ---
-from langchain_community.vectorstores import Chroma
-# MODIFICADO: Usamos el wrapper de LangChain para 'sentence-transformers'
+from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-# MODIFICADO: Ya no necesitamos la clave de API para *esta* parte
-# from config import ANTHROPIC_API_KEY 
 
-# --- Constantes del Proyecto ---
-HOMEPAGE_URL = "https://krebsonsecurity.com/"
-CHROMA_DB_PATH = "./chroma_db"
-# MODIFICADO: Definimos el nombre del modelo de embeddings local
-EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
+# Import centralized configuration and logger
+from config import (
+    CHROMA_DB_PATH,
+    EMBEDDING_MODEL_NAME,
+    logger  # Use the configured logger
+)
+
+# --- Module-Specific Constants ---
+KREBS_HOMEPAGE_URL = "https://krebsonsecurity.com/"
+# Spoof a real browser's User-Agent to avoid 403 Forbidden errors
+REQUEST_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.114 Safari/537.36"
+}
+
 
 def fetch_latest_article_text() -> str:
     """
-    Esta función está 100% correcta. No hay cambios aquí.
-    (La dejamos tal cual)
+    Fetches the full text of the latest article from KrebsOnSecurity.
+
+    It first scrapes the homepage to find the link to the most recent
+    article, then navigates to that article's page to extract its
+    full text content.
+
+    Returns:
+        str: The full, clean text of the article. Returns an empty
+             string if any step in the scraping process fails.
     """
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.114 Safari/537.36"
-    }
-    
     try:
-        print(f"Buscando el último artículo en: {HOMEPAGE_URL}")
-        response_home = requests.get(HOMEPAGE_URL, headers=headers, timeout=10)
-        response_home.raise_for_status()
+        # --- Step A: Scrape the homepage ---
+        logger.info(f"Scraping homepage to find latest article: {KREBS_HOMEPAGE_URL}")
+        response_home = requests.get(
+            KREBS_HOMEPAGE_URL, headers=REQUEST_HEADERS, timeout=10
+        )
+        response_home.raise_for_status()  # Check for HTTP errors
         soup_home = BeautifulSoup(response_home.content, 'html.parser')
-        
+
+        # --- Step B: Find the article link ---
         first_article_header = soup_home.find('h2', class_='entry-title')
         if not first_article_header:
-            print("Error: No se pudo encontrar el 'h2.entry-title' en la página principal.")
+            logger.error("Could not find 'h2.entry-title' on homepage. HTML structure may have changed.")
             return ""
         
         article_link_tag = first_article_header.find('a')
         if not article_link_tag or 'href' not in article_link_tag.attrs:
-            print("Error: No se pudo encontrar el tag <a> con 'href' en el header.")
+            logger.error("Found 'h2.entry-title' but no <a> tag with 'href' inside.")
             return ""
-            
+        
         article_url = article_link_tag['href']
-        print(f"Último artículo encontrado: {article_url}")
+        logger.info(f"Found latest article URL: {article_url}")
 
-        print(f"Iniciando ingesta desde: {article_url}")
-        response_article = requests.get(article_url, headers=headers, timeout=10)
+        # --- Step C: Scrape the article page ---
+        logger.info(f"Fetching article content from: {article_url}")
+        response_article = requests.get(
+            article_url, headers=REQUEST_HEADERS, timeout=10
+        )
         response_article.raise_for_status()
         soup_article = BeautifulSoup(response_article.content, 'html.parser')
-        
+
+        # --- Step D: Extract the content ---
         entry_div = soup_article.find('div', class_='entry-content')
-        if entry_div:
-            paragraphs = entry_div.find_all('p')
-            article_text = "\n".join([p.get_text() for p in paragraphs])
-            return article_text
-        else:
-            print("Error: No se pudo encontrar el div 'entry-content' del artículo.")
+        if not entry_div:
+            logger.error(f"Could not find 'div.entry-content' on article page: {article_url}. HTML may have changed.")
             return ""
+        
+        paragraphs = entry_div.find_all('p')
+        article_text = "\n".join([p.get_text() for p in paragraphs])
+        return article_text
 
     except requests.RequestException as e:
-        print(f"Error durante la solicitud web: {e}")
+        logger.error(f"A web request failed during scraping: {e}")
+        return ""
+    except Exception as e:
+        logger.error(f"An unexpected error occurred in fetch_latest_article_text: {e}")
         return ""
 
-# --- Función para procesar y almacenar (MODIFICADA) ---
-def process_and_store_text(text: str):
+
+def process_and_store_text(text: str) -> None:
     """
-    Toma el texto crudo, lo divide en trozos (chunks),
-    crea embeddings y los almacena en ChromaDB.
+    Processes raw text and stores it in the vector database.
+
+    The process involves:
+    1. Chunking: Splitting the text into small, overlapping chunks.
+    2. Embedding: Converting each chunk into a vector using a local model.
+    3. Storing: Saving the chunks and their vectors to ChromaDB.
+
+    Args:
+        text: The raw article text to process.
+
+    Side Effects:
+        Writes data to the ChromaDB directory specified in config.py.
     """
     if not text:
-        print("No hay texto para procesar.")
+        logger.warning("No text provided to process_and_store_text. Skipping.")
         return
 
-    print("\n--- Iniciando procesamiento de texto ---")
-    
-    # 1. Dividir (Chunking) - (Sin cambios, esto estaba perfecto)
-    text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=1000,
-        chunk_overlap=200
-    )
-    documents = text_splitter.create_documents([text])
-    print(f"Texto dividido en {len(documents)} documentos (chunks).")
+    try:
+        # --- 1. Chunking ---
+        logger.info("Splitting text into documents (chunks)...")
+        text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=1000,
+            chunk_overlap=200,
+            separators=["\n\n", "\n", ". ", " ", ""]
+        )
+        documents = text_splitter.create_documents([text])
+        logger.info(f"Text split into {len(documents)} documents.")
 
-    # 2. Vectorizar (Embedding) - (MODIFICADO)
-    # Inicializamos el "traductor" local.
-    # Usará 'sentence-transformers' por debajo.
-    print(f"Inicializando modelo de embeddings local: {EMBEDDING_MODEL_NAME}...")
-    # La primera vez que ejecutes esto, descargará el modelo (solo una vez).
-    embeddings_model = HuggingFaceEmbeddings(
-        model_name=EMBEDDING_MODEL_NAME
-    )
-    print("Modelo de embeddings cargado en memoria.")
+        # --- 2. Embedding ---
+        logger.info(f"Initializing local embedding model: {EMBEDDING_MODEL_NAME}")
+        # This will download the model from Hugging Face if not cached
+        embeddings_model = HuggingFaceEmbeddings(
+            model_name=EMBEDDING_MODEL_NAME
+        )
+        logger.info("Embedding model loaded successfully.")
 
-    # 3. Almacenar (Store) - (Sin cambios, esto estaba perfecto)
-    print(f"Creando/actualizando base de datos vectorial en: {CHROMA_DB_PATH}")
-    vector_store = Chroma.from_documents(
-        documents=documents,
-        embedding=embeddings_model,
-        persist_directory=CHROMA_DB_PATH
-    )
-    
-    print("¡Texto procesado y almacenado exitosamente en ChromaDB!")
+        # --- 3. Storing ---
+        logger.info(f"Creating/updating vector store at: {CHROMA_DB_PATH}")
+        # This creates the directory if it doesn't exist
+        # and adds the new documents.
+        Chroma.from_documents(
+            documents=documents,
+            embedding=embeddings_model,
+            persist_directory=CHROMA_DB_PATH
+        )
+        
+        logger.info("Successfully processed and stored text in ChromaDB!")
+
+    except Exception as e:
+        logger.error(f"Failed to process and store text: {e}", exc_info=True)
+        # exc_info=True adds the full traceback to the log
 
 
-# --- Punto de entrada (Sin cambios, esto estaba perfecto) ---
-if __name__ == "__main__":
+def main():
+    """
+    Main function to run the ingestion process as a standalone script.
+    Fetches the latest article and stores it in the database.
+    """
+    logger.info("--- [START] Data Ingestion Script ---")
     article_text = fetch_latest_article_text()
     
     if article_text:
-        print("\n--- Texto Extraído Exitosamente ---")
-        print(article_text[:500] + "...")
-        print(f"\nTotal de caracteres: {len(article_text)}")
+        logger.info(f"Successfully fetched article text ({len(article_text)} characters).")
+        # Log a small preview
+        logger.info(f"Article preview: {article_text[:200]}...")
         
         process_and_store_text(article_text)
     else:
-        print("No se pudo extraer texto. No se procesará nada.")
+        logger.warning("Failed to fetch article text. Ingestion aborted.")
+    
+    logger.info("--- [END] Data Ingestion Script ---")
+
+
+if __name__ == "__main__":
+    # This block allows the script to be run directly
+    # e.g., `python ingest.py`
+    main()
